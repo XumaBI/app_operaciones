@@ -78,11 +78,9 @@ const DOCS_CONFIG: Record<string, DocTipo[]> = {
     { label: "Activos", slug: "ACTIVOS" },
     { label: "Cancelaciones", slug: "CANCELACIONES" },
   ],
-  CARIBE: [
-    { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
-    { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
-    { label: "Órd. Asoc. Liquidación", slug: "ORDENES_LIQUIDACION" },
-    { label: "Órd. Asoc. Facturación", slug: "ORDENES_FACTURACION" },
+  CRB: [
+    { label: "Positivo", slug: "POSITIVO" },
+    { label: "Negativo", slug: "NEGATIVO" },
   ],
   EFIGAS: [
     { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
