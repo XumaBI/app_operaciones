@@ -55,6 +55,8 @@ interface ArchivoEnBucket {
 interface DocTipo {
   label: string;
   slug: string;
+  // Extensiones permitidas; por defecto, todas las de EXTENSIONES_ACEPTADAS.
+  extensiones?: string[];
 }
 
 type EstadoDoc = "idle" | "subiendo" | "exito" | "error";
@@ -69,6 +71,9 @@ interface DocState {
 }
 
 // ── Config: tipos de documento por distribuidora (cod) ─────────────────────────
+// Las claves deben ser exactamente el `cod` de la BD (3 caracteres), que también
+// forma parte de las rutas y nombres de archivo en MinIO.
+// EFG = Efigas · STG = Surtigas · GJR = Guajira · CRB = Caribe
 const DOCS_CONFIG: Record<string, DocTipo[]> = {
   GDO: [
     { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
@@ -82,12 +87,15 @@ const DOCS_CONFIG: Record<string, DocTipo[]> = {
     { label: "Positivo", slug: "POSITIVO" },
     { label: "Negativo", slug: "NEGATIVO" },
   ],
-  EFIGAS: [
-    { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
-    { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
-    { label: "Activos", slug: "ACTIVOS" },
+  // Solo Excel: el cierre exige un .csv con ";" y UTF-8, que garantiza la conversión.
+  EFG: [
+    {
+      label: "Microseguros CVR",
+      slug: "MICROSEGUROS_CVR",
+      extensiones: ["xlsx", "xls"],
+    },
   ],
-  SURTIGAS: [
+  STG: [
     { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
     { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
     { label: "Cancelaciones", slug: "CANCELACIONES" },
@@ -96,25 +104,52 @@ const DOCS_CONFIG: Record<string, DocTipo[]> = {
     { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
     { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
   ],
-  GUAJIRA: [
+  GJR: [
     { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
     { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
   ],
 };
 
-// Fallback para distribuidoras sin config explícita
+// Fallback para distribuidoras sin config explícita (la pantalla lo advierte)
 const DEFAULT_DOCS: DocTipo[] = [
   { label: "Acta de Liquidación", slug: "ACTA_LIQUIDACION" },
   { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
 ];
 
-// ── Constants ──────────────────────────────────────────────────────────────────
-const TIPOS_ACEPTADOS = ".xlsx,.xls,.csv,.txt";
+// Aseguradoras habilitadas por distribuidora: cod de la BD → código que usa el
+// cierre. Una distribuidora que no esté aquí admite todas las aseguradoras.
+// Nota: en Efigas, Sura entra siempre como SUR (carpeta y archivo de entrada).
+const ASEGURADORAS_CONFIG: Record<string, Record<string, string>> = {
+  EFG: { ALF: "ALF", HDI: "HDI", SUR: "SUR", SURA: "SUR" },
+};
 
-const MESES = Array.from({ length: 12 }, (_, i) => {
-  const mes = String(i + 1).padStart(2, "0");
-  return { label: `2026-${mes}`, value: `2026-${mes}` };
+// ── Constants ──────────────────────────────────────────────────────────────────
+const EXTENSIONES_ACEPTADAS = ["xlsx", "xls", "csv", "txt"];
+
+// Años desde 2026 hasta el siguiente al actual.
+const ANIO_INICIAL = 2026;
+const ANIO_FINAL = Math.max(new Date().getFullYear() + 1, ANIO_INICIAL);
+
+const ANIOS = Array.from({ length: ANIO_FINAL - ANIO_INICIAL + 1 }, (_, i) => {
+  const anio = String(ANIO_INICIAL + i);
+  return { label: anio, value: anio };
 });
+
+// El valor lleva cero a la izquierda: el período se arma como YYYY-MM.
+const MESES = [
+  "Enero",
+  "Febrero",
+  "Marzo",
+  "Abril",
+  "Mayo",
+  "Junio",
+  "Julio",
+  "Agosto",
+  "Septiembre",
+  "Octubre",
+  "Noviembre",
+  "Diciembre",
+].map((label, i) => ({ label, value: String(i + 1).padStart(2, "0") }));
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 function formatearPeso(bytes: number): string {
@@ -129,6 +164,23 @@ function getExtension(nombre: string): string {
 
 const EXTENSIONES_EXCEL = ["xlsx", "xls"];
 
+// Extensión con la que el archivo llega al bucket (los Excel se suben como CSV).
+function extensionFinal(nombre: string): string {
+  const ext = getExtension(nombre);
+  return EXTENSIONES_EXCEL.includes(ext) ? "csv" : ext;
+}
+
+function extensionesDe(doc: DocTipo): string[] {
+  return doc.extensiones ?? EXTENSIONES_ACEPTADAS;
+}
+
+// Código de la aseguradora para el cierre, o null si no está habilitada.
+function getCodAseguradora(codDist: string, codAseg: string): string | null {
+  const permitidas = ASEGURADORAS_CONFIG[codDist.toUpperCase()];
+  if (!permitidas) return codAseg;
+  return permitidas[codAseg.toUpperCase()] ?? null;
+}
+
 async function convertirACsv(archivo: File): Promise<File> {
   const ext = getExtension(archivo.name);
   if (!EXTENSIONES_EXCEL.includes(ext)) return archivo;
@@ -142,8 +194,12 @@ async function convertirACsv(archivo: File): Promise<File> {
   return new File([csv], nombreCsv, { type: "text/csv" });
 }
 
+function tieneDocsConfig(cod: string): boolean {
+  return cod.toUpperCase() in DOCS_CONFIG;
+}
+
 function getDocsTipo(cod: string): DocTipo[] {
-  return DOCS_CONFIG[cod.toUpperCase()] ?? DEFAULT_DOCS;
+  return tieneDocsConfig(cod) ? DOCS_CONFIG[cod.toUpperCase()] : DEFAULT_DOCS;
 }
 
 function crearEstadoInicial(docs: DocTipo[]): Record<string, DocState> {
@@ -202,7 +258,10 @@ export default function Ejecucion() {
     useState<Distribuidora | null>(null);
   const [aseguradoraObj, setAseguradoraObj] =
     useState<Aseguradora | null>(null);
-  const [anioMes, setAnioMes] = useState<string>("");
+  const [anio, setAnio] = useState<string>("");
+  const [mes, setMes] = useState<string>("");
+  // Período YYYY-MM; vacío hasta que se elijan año y mes.
+  const anioMes = anio && mes ? `${anio}-${mes}` : "";
   const [docEstados, setDocEstados] = useState<Record<string, DocState>>({});
   const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -220,6 +279,7 @@ export default function Ejecucion() {
     enProceso: cierreEnProceso,
     error: errorCierre,
     ejecutar: ejecutarCierre,
+    restaurar: restaurarCierre,
     reset: resetCierre,
   } = useCierre();
 
@@ -227,6 +287,11 @@ export default function Ejecucion() {
 
   // ── Derived ──────────────────────────────────────────────────────────────────
   const docsTipos = distribuidoraObj ? getDocsTipo(distribuidoraObj.cod) : [];
+
+  const codAseguradora =
+    distribuidoraObj && aseguradoraObj
+      ? getCodAseguradora(distribuidoraObj.cod, aseguradoraObj.cod)
+      : null;
 
   const archivosListos = docsTipos.filter(
     (d) =>
@@ -245,7 +310,7 @@ export default function Ejecucion() {
   const hayArchivosParaEnviar =
     archivosListos.length > 0 &&
     !!anioMes &&
-    !!aseguradoraObj &&
+    !!codAseguradora &&
     !enviando;
 
   // El cierre solo se habilita cuando TODOS los documentos requeridos ya están
@@ -253,7 +318,7 @@ export default function Ejecucion() {
   const todosCompletos =
     docsTipos.length > 0 &&
     archivosExitosos.length === docsTipos.length &&
-    !!aseguradoraObj &&
+    !!codAseguradora &&
     !!anioMes;
 
   const puedeEjecutarCierre =
@@ -264,10 +329,16 @@ export default function Ejecucion() {
     value: d.nombre,
   }));
 
-  const opcionesAseguradora = aseguradoras.map((a) => ({
-    label: a.nombre,
-    value: a.nombre,
-  }));
+  const opcionesAseguradora = aseguradoras
+    .filter(
+      (a) =>
+        !distribuidoraObj ||
+        getCodAseguradora(distribuidoraObj.cod, a.cod) !== null
+    )
+    .map((a) => ({ label: a.nombre, value: a.nombre }));
+
+  // Mientras viaja el POST aún no hay dag_run_id que permita recuperar la corrida.
+  const bloquearSelectores = enviando || estadoCierre === "lanzando";
 
   // ── Handlers ──────────────────────────────────────────────────────────────────
   const actualizarDoc = (slug: string, partial: Partial<DocState>) => {
@@ -280,6 +351,14 @@ export default function Ejecucion() {
   const handleSeleccionarDistribuidora = (nombre: string) => {
     const dist = distribuidoras.find((d) => d.nombre === nombre) ?? null;
     setDistribuidoraObj(dist);
+    // Descarta la aseguradora elegida si no aplica a la nueva distribuidora.
+    if (
+      dist &&
+      aseguradoraObj &&
+      getCodAseguradora(dist.cod, aseguradoraObj.cod) === null
+    ) {
+      setAseguradoraObj(null);
+    }
   };
 
   const handleSeleccionarAseguradora = (nombre: string) => {
@@ -303,12 +382,19 @@ export default function Ejecucion() {
     const docs = getDocsTipo(distribuidoraObj.cod);
     setDocEstados(crearEstadoInicial(docs));
 
-    if (!aseguradoraObj || !anioMes) return;
+    if (!codAseguradora || !anioMes) return;
+
+    // Retoma el seguimiento si ya hay un cierre en curso para esta selección.
+    restaurarCierre({
+      distribuidora: distribuidoraObj.cod,
+      aseguradora: codAseguradora,
+      periodo: anioMes,
+    });
 
     const controller = new AbortController();
     setCargandoListado(true);
 
-    const folder = `cierres/${distribuidoraObj.cod}/${aseguradoraObj.cod}/${anioMes}`;
+    const folder = `cierres/${distribuidoraObj.cod}/${codAseguradora}/${anioMes}`;
 
     apiClient
       .get<ArchivoEnBucket[]>("/archivos/list", {
@@ -345,12 +431,12 @@ export default function Ejecucion() {
       .finally(() => setCargandoListado(false));
 
     return () => controller.abort();
-  }, [distribuidoraObj, aseguradoraObj, anioMes, resetCierre]);
+  }, [distribuidoraObj, codAseguradora, anioMes, resetCierre, restaurarCierre]);
 
   // Carpeta donde Airflow deja los resultados: misma ruta de carga + /resultado.
   const carpetaResultado =
-    distribuidoraObj && aseguradoraObj && anioMes
-      ? `cierres/${distribuidoraObj.cod}/${aseguradoraObj.cod}/${anioMes}/resultado`
+    distribuidoraObj && codAseguradora && anioMes
+      ? `cierres/${distribuidoraObj.cod}/${codAseguradora}/${anioMes}/resultado`
       : "";
 
   const cargarResultados = useCallback(() => {
@@ -391,7 +477,7 @@ export default function Ejecucion() {
           params: { folder: carpetaResultado },
           responseType: "blob",
         });
-        const nombre = `resultado-${distribuidoraObj?.cod}-${aseguradoraObj?.cod}-${anioMes}.zip`;
+        const nombre = `resultado-${distribuidoraObj?.cod}-${codAseguradora}-${anioMes}.zip`;
         dispararDescarga(res.data, nombre);
       }
     } catch {
@@ -401,8 +487,18 @@ export default function Ejecucion() {
     }
   };
 
-  const handleFileSelect = (slug: string, file: File) => {
-    actualizarDoc(slug, { archivo: file, estado: "idle", progreso: 0, mensaje: "" });
+  const handleFileSelect = (doc: DocTipo, file: File) => {
+    const permitidas = extensionesDe(doc);
+    if (!permitidas.includes(getExtension(file.name))) {
+      actualizarDoc(doc.slug, {
+        archivo: null,
+        estado: "error",
+        progreso: 0,
+        mensaje: `Formato no permitido. Usa ${permitidas.join(", ")}.`,
+      });
+      return;
+    }
+    actualizarDoc(doc.slug, { archivo: file, estado: "idle", progreso: 0, mensaje: "" });
   };
 
   const handleFileRemove = (slug: string) => {
@@ -410,7 +506,7 @@ export default function Ejecucion() {
   };
 
   const handleEnviarTodos = async () => {
-    if (!distribuidoraObj || !aseguradoraObj || !anioMes) return;
+    if (!distribuidoraObj || !codAseguradora || !anioMes) return;
     setConfirmOpen(false);
 
     const paraEnviar = docsTipos.filter(
@@ -423,7 +519,7 @@ export default function Ejecucion() {
       paraEnviar.map(async (doc) => {
         const archivoOriginal = docEstados[doc.slug].archivo!;
         const archivo = await convertirACsv(archivoOriginal);
-        const nombreFinal = `${doc.slug}-${distribuidoraObj.cod}-${aseguradoraObj.cod}-${anioMes}.${getExtension(archivo.name)}`;
+        const nombreFinal = `${doc.slug}-${distribuidoraObj.cod}-${codAseguradora}-${anioMes}.${getExtension(archivo.name)}`;
         const archivoRenombrado = new File([archivo], nombreFinal, {
           type: archivo.type,
         });
@@ -431,7 +527,7 @@ export default function Ejecucion() {
         formData.append("file", archivoRenombrado);
         formData.append(
           "folder",
-          `cierres/${distribuidoraObj.cod}/${aseguradoraObj.cod}/${anioMes}`
+          `cierres/${distribuidoraObj.cod}/${codAseguradora}/${anioMes}`
         );
 
         actualizarDoc(doc.slug, { estado: "subiendo", progreso: 0 });
@@ -463,11 +559,11 @@ export default function Ejecucion() {
   };
 
   const handleEjecutarCierre = () => {
-    if (!distribuidoraObj || !aseguradoraObj || !anioMes) return;
+    if (!distribuidoraObj || !codAseguradora || !anioMes) return;
     setConfirmCierreOpen(false);
     ejecutarCierre({
       distribuidora: distribuidoraObj.cod,
-      aseguradora: aseguradoraObj.cod,
+      aseguradora: codAseguradora,
       periodo: anioMes,
     });
   };
@@ -488,32 +584,52 @@ export default function Ejecucion() {
       </Typography>
 
       {/* Selectors */}
-      <Box display="flex" gap={2} mb={4} sx={{ maxWidth: 720 }}>
-        <Box flex={1}>
+      <Box
+        mb={4}
+        sx={{
+          display: "grid",
+          gridTemplateColumns: {
+            xs: "1fr",
+            sm: "repeat(2, 1fr)",
+            md: "2fr 2fr 1fr 1fr",
+          },
+          gap: 2,
+        }}
+      >
+        <Box minWidth={0}>
           <Selector
             label="Distribuidora"
             options={opcionesDistribuidora}
             value={distribuidoraObj?.nombre ?? ""}
             onChange={handleSeleccionarDistribuidora}
-            disabled={loadingDist || enviando}
+            disabled={loadingDist || bloquearSelectores}
           />
         </Box>
-        <Box flex={1}>
+        <Box minWidth={0}>
           <Selector
             label="Aseguradora"
             options={opcionesAseguradora}
             value={aseguradoraObj?.nombre ?? ""}
             onChange={handleSeleccionarAseguradora}
-            disabled={loadingAseg || enviando}
+            disabled={loadingAseg || bloquearSelectores}
           />
         </Box>
-        <Box flex={1}>
+        <Box minWidth={0}>
           <Selector
-            label="Año-Mes"
+            label="Año"
+            options={ANIOS}
+            value={anio}
+            onChange={setAnio}
+            disabled={bloquearSelectores}
+          />
+        </Box>
+        <Box minWidth={0}>
+          <Selector
+            label="Mes"
             options={MESES}
-            value={anioMes}
-            onChange={setAnioMes}
-            disabled={enviando}
+            value={mes}
+            onChange={setMes}
+            disabled={bloquearSelectores}
           />
         </Box>
       </Box>
@@ -521,6 +637,34 @@ export default function Ejecucion() {
       {/* Document section */}
       {distribuidoraObj && docsTipos.length > 0 && (
         <>
+          {/* Aviso: distribuidora sin configuración de documentos */}
+          {!tieneDocsConfig(distribuidoraObj.cod) && (
+            <Box
+              role="alert"
+              sx={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 1.2,
+                mb: 2,
+                p: "12px 14px",
+                borderRadius: 2,
+                border: "1px solid rgba(245,158,11,0.4)",
+                background: "rgba(245,158,11,0.08)",
+              }}
+            >
+              <WarningAmberIcon sx={{ fontSize: 20, color: "#f59e0b" }} />
+              <Typography
+                variant="body2"
+                sx={{ color: "rgba(255,255,255,0.8)" }}
+              >
+                <strong>{distribuidoraObj.nombre}</strong> (código{" "}
+                {distribuidoraObj.cod}) no tiene documentos configurados. Se
+                muestra la lista por defecto, que puede estar incompleta.
+                Confirma con support-bi@xuma.la antes de ejecutar el cierre.
+              </Typography>
+            </Box>
+          )}
+
           {/* Section header */}
           <Box
             display="flex"
@@ -644,7 +788,7 @@ export default function Ejecucion() {
                     setDraggingSlug(null);
                     if (!clickable) return;
                     const file = e.dataTransfer.files[0];
-                    if (file) handleFileSelect(doc.slug, file);
+                    if (file) handleFileSelect(doc, file);
                   }}
                   sx={{
                     border: "1.5px solid",
@@ -843,7 +987,7 @@ export default function Ejecucion() {
                             fontSize: "10px",
                           }}
                         >
-                          xlsx · xls · csv · txt
+                          {extensionesDe(doc).join(" · ")}
                         </Typography>
                       </>
                     )}
@@ -908,11 +1052,11 @@ export default function Ejecucion() {
                       inputRefs.current[doc.slug] = el;
                     }}
                     type="file"
-                    accept={TIPOS_ACEPTADOS}
+                    accept={extensionesDe(doc).map((e) => `.${e}`).join(",")}
                     style={{ display: "none" }}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) handleFileSelect(doc.slug, file);
+                      if (file) handleFileSelect(doc, file);
                       e.target.value = "";
                     }}
                   />
@@ -937,7 +1081,7 @@ export default function Ejecucion() {
                 : !aseguradoraObj
                 ? "Selecciona la aseguradora para habilitar el envío."
                 : !anioMes
-                ? "Selecciona el período para habilitar el envío."
+                ? "Selecciona el año y el mes para habilitar el envío."
                 : archivosListos.length === 0
                 ? "Agrega archivos para continuar."
                 : ""}
@@ -1258,7 +1402,7 @@ export default function Ejecucion() {
             {archivosListos.map((doc) => {
               const archivo = docEstados[doc.slug]?.archivo;
               if (!archivo) return null;
-              const nombreFinal = `${doc.slug}-${distribuidoraObj?.cod}-${aseguradoraObj?.cod}-${anioMes}.${getExtension(archivo.name)}`;
+              const nombreFinal = `${doc.slug}-${distribuidoraObj?.cod}-${codAseguradora}-${anioMes}.${extensionFinal(archivo.name)}`;
               return (
                 <Box
                   key={doc.slug}
