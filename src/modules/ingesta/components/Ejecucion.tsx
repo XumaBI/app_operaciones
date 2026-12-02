@@ -57,6 +57,9 @@ interface DocTipo {
   slug: string;
   // Extensiones permitidas; por defecto, todas las de EXTENSIONES_ACEPTADAS.
   extensiones?: string[];
+  // false = el Excel se sube tal cual, con todas sus hojas. Por defecto se
+  // convierte a CSV, que solo conserva la primera hoja.
+  convertirCsv?: boolean;
 }
 
 type EstadoDoc = "idle" | "subiendo" | "exito" | "error";
@@ -68,6 +71,8 @@ interface DocState {
   mensaje: string;
   tamano?: number;
   subidoEn?: string;
+  // Advertencia no bloqueante sobre el archivo elegido (ej. hojas que se pierden).
+  aviso?: string;
 }
 
 // ── Config: tipos de documento por distribuidora (cod) ─────────────────────────
@@ -88,10 +93,22 @@ const DOCS_CONFIG: Record<string, DocTipo[]> = {
     { label: "Negativo", slug: "NEGATIVO" },
   ],
   // Solo Excel: el cierre exige un .csv con ";" y UTF-8, que garantiza la conversión.
+  // Excepción: Reintegros trae varias hojas y se sube como .xlsx sin convertir.
   EFG: [
     {
       label: "Microseguros CVR",
       slug: "MICROSEGUROS_CVR",
+      extensiones: ["xlsx", "xls"],
+    },
+    {
+      label: "Reintegros",
+      slug: "REINTEGROS",
+      extensiones: ["xlsx"],
+      convertirCsv: false,
+    },
+    {
+      label: "Acta de Liquidación",
+      slug: "ACTA_LIQUIDACION",
       extensiones: ["xlsx", "xls"],
     },
   ],
@@ -116,11 +133,11 @@ const DEFAULT_DOCS: DocTipo[] = [
   { label: "Acta de Facturación", slug: "ACTA_FACTURACION" },
 ];
 
-// Aseguradoras habilitadas por distribuidora: cod de la BD → código que usa el
-// cierre. Una distribuidora que no esté aquí admite todas las aseguradoras.
-// Nota: en Efigas, Sura entra siempre como SUR (carpeta y archivo de entrada).
-const ASEGURADORAS_CONFIG: Record<string, Record<string, string>> = {
-  EFG: { ALF: "ALF", HDI: "HDI", SUR: "SUR", SURA: "SUR" },
+// Aseguradoras habilitadas por distribuidora (cod de la BD). Una distribuidora
+// que no esté aquí admite todas. El cod se envía tal cual: es el mismo en la BD,
+// la API, las carpetas y los nombres de archivo (Sura = SUR, nunca SURA).
+const ASEGURADORAS_CONFIG: Record<string, string[]> = {
+  EFG: ["ALF", "HDI", "SUR"],
 };
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -165,9 +182,15 @@ function getExtension(nombre: string): string {
 const EXTENSIONES_EXCEL = ["xlsx", "xls"];
 
 // Extensión con la que el archivo llega al bucket (los Excel se suben como CSV).
-function extensionFinal(nombre: string): string {
-  const ext = getExtension(nombre);
-  return EXTENSIONES_EXCEL.includes(ext) ? "csv" : ext;
+function seConvierte(doc: DocTipo, nombre: string): boolean {
+  return (
+    doc.convertirCsv !== false &&
+    EXTENSIONES_EXCEL.includes(getExtension(nombre))
+  );
+}
+
+function extensionFinal(doc: DocTipo, nombre: string): string {
+  return seConvierte(doc, nombre) ? "csv" : getExtension(nombre);
 }
 
 function extensionesDe(doc: DocTipo): string[] {
@@ -178,12 +201,11 @@ function extensionesDe(doc: DocTipo): string[] {
 function getCodAseguradora(codDist: string, codAseg: string): string | null {
   const permitidas = ASEGURADORAS_CONFIG[codDist.toUpperCase()];
   if (!permitidas) return codAseg;
-  return permitidas[codAseg.toUpperCase()] ?? null;
+  return permitidas.includes(codAseg.toUpperCase()) ? codAseg : null;
 }
 
-async function convertirACsv(archivo: File): Promise<File> {
-  const ext = getExtension(archivo.name);
-  if (!EXTENSIONES_EXCEL.includes(ext)) return archivo;
+async function convertirACsv(doc: DocTipo, archivo: File): Promise<File> {
+  if (!seConvierte(doc, archivo.name)) return archivo;
 
   const buffer = await archivo.arrayBuffer();
   const wb = XLSX.read(buffer, { type: "array" });
@@ -487,7 +509,7 @@ export default function Ejecucion() {
     }
   };
 
-  const handleFileSelect = (doc: DocTipo, file: File) => {
+  const handleFileSelect = async (doc: DocTipo, file: File) => {
     const permitidas = extensionesDe(doc);
     if (!permitidas.includes(getExtension(file.name))) {
       actualizarDoc(doc.slug, {
@@ -498,11 +520,55 @@ export default function Ejecucion() {
       });
       return;
     }
-    actualizarDoc(doc.slug, { archivo: file, estado: "idle", progreso: 0, mensaje: "" });
+    actualizarDoc(doc.slug, {
+      archivo: file,
+      estado: "idle",
+      progreso: 0,
+      mensaje: "",
+      aviso: undefined,
+    });
+
+    // Al convertir a CSV solo se conserva la primera hoja: avisa si hay más.
+    if (!seConvierte(doc, file.name)) return;
+    try {
+      const wb = XLSX.read(await file.arrayBuffer(), {
+        type: "array",
+        bookSheets: true, // solo los nombres de hoja, sin leer las celdas
+      });
+      const hojas = wb.SheetNames;
+      if (hojas.length <= 1) return;
+      const aviso = `Tiene ${hojas.length} hojas: solo se enviará la primera («${hojas[0]}»).`;
+      // Ignora el resultado si mientras tanto se eligió otro archivo.
+      setDocEstados((prev) =>
+        prev[doc.slug]?.archivo === file
+          ? { ...prev, [doc.slug]: { ...prev[doc.slug], aviso } }
+          : prev
+      );
+    } catch {
+      setDocEstados((prev) =>
+        prev[doc.slug]?.archivo === file
+          ? {
+              ...prev,
+              [doc.slug]: {
+                ...prev[doc.slug],
+                archivo: null,
+                estado: "error",
+                mensaje: "No se pudo leer el Excel.",
+              },
+            }
+          : prev
+      );
+    }
   };
 
   const handleFileRemove = (slug: string) => {
-    actualizarDoc(slug, { archivo: null, estado: "idle", progreso: 0, mensaje: "" });
+    actualizarDoc(slug, {
+      archivo: null,
+      estado: "idle",
+      progreso: 0,
+      mensaje: "",
+      aviso: undefined,
+    });
   };
 
   const handleEnviarTodos = async () => {
@@ -518,7 +584,7 @@ export default function Ejecucion() {
     await Promise.allSettled(
       paraEnviar.map(async (doc) => {
         const archivoOriginal = docEstados[doc.slug].archivo!;
-        const archivo = await convertirACsv(archivoOriginal);
+        const archivo = await convertirACsv(doc, archivoOriginal);
         const nombreFinal = `${doc.slug}-${distribuidoraObj.cod}-${codAseguradora}-${anioMes}.${getExtension(archivo.name)}`;
         const archivoRenombrado = new File([archivo], nombreFinal, {
           type: archivo.type,
@@ -962,6 +1028,22 @@ export default function Ejecucion() {
                         >
                           {formatearPeso(est.archivo!.size)}
                         </Typography>
+                        {est.aviso && (
+                          <Box
+                            display="flex"
+                            alignItems="flex-start"
+                            gap={0.5}
+                            sx={{ color: "#f59e0b", px: 0.5 }}
+                          >
+                            <WarningAmberIcon sx={{ fontSize: 13, mt: "1px" }} />
+                            <Typography
+                              variant="caption"
+                              sx={{ fontSize: "10px", lineHeight: 1.3 }}
+                            >
+                              {est.aviso}
+                            </Typography>
+                          </Box>
+                        )}
                       </>
                     ) : (
                       <>
@@ -1402,7 +1484,8 @@ export default function Ejecucion() {
             {archivosListos.map((doc) => {
               const archivo = docEstados[doc.slug]?.archivo;
               if (!archivo) return null;
-              const nombreFinal = `${doc.slug}-${distribuidoraObj?.cod}-${codAseguradora}-${anioMes}.${extensionFinal(archivo.name)}`;
+              const nombreFinal = `${doc.slug}-${distribuidoraObj?.cod}-${codAseguradora}-${anioMes}.${extensionFinal(doc, archivo.name)}`;
+              const aviso = docEstados[doc.slug]?.aviso;
               return (
                 <Box
                   key={doc.slug}
@@ -1434,6 +1517,14 @@ export default function Ejecucion() {
                   >
                     {nombreFinal}
                   </Typography>
+                  {aviso && (
+                    <Typography
+                      variant="caption"
+                      sx={{ color: "#f59e0b", display: "block", mt: 0.3 }}
+                    >
+                      {aviso}
+                    </Typography>
+                  )}
                 </Box>
               );
             })}
