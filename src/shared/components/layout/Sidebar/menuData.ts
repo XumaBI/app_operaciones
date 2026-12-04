@@ -192,6 +192,7 @@ export const MENU_DATA: Dominio[] = [
             path: "ingesta-operaciones",
             informes: [
               { name: "Cierres de Distribuidora", path: "Ejecucion", type: "componente" },
+              { name: "Mes Colectivo", path: "mes-colectivo", type: "componente" },
             ],
           },
         ],
